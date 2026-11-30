@@ -70,7 +70,7 @@ class VaultMatrixParity(unittest.TestCase):
         self.assertIn("issues: write", workflow)
         self.assertIn("github.event.action != 'labeled'", workflow)
         self.assertIn("gh api --method POST", workflow)
-        for label in ("bench:inmem", "bench:ab-inmem", "bench:raft-1", "bench:raft-3"):
+        for label in ("bench:inmem", "bench:ab-inmem", "bench:raft-1", "bench:raft-3", "bench:pki"):
             self.assertIn("github.event.label.name == '" + label + "'", workflow)
             self.assertIn("          " + label + "|", workflow)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", workflow)
@@ -79,6 +79,9 @@ class VaultMatrixParity(unittest.TestCase):
         self.assertIn("none 10,100 4", workflow)
         self.assertIn("0b69ae8e7393ffea0f7b80b07b7d601526e2918f 10,100 4", workflow)
         self.assertIn("if [[ \"$BENCH_LABEL\" == 'bench:ab-inmem' ]]", workflow)
+        self.assertIn("github.event.action == 'labeled'", workflow)
+        self.assertIn("VCLI_BENCH_MODE=pki bash scripts/bench-compare.sh", workflow)
+        self.assertIn("f7749370742200c448043312a0c5bfb491a5bb85 10,100 4", workflow)
         self.assertNotIn("pull_request_target:", workflow)
     def test_macos_safety_job_is_mandatory_and_uses_gnu_runtime(self):
         workflow = (RUNNER.parents[2] / ".github" / "workflows" / "ci.yml").read_text()
