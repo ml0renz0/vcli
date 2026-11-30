@@ -143,6 +143,33 @@ class RecursiveBenchmarkDesignTests(TestCase):
                 bench.run_set("fixture", 3, Path("/tmp/base"), None)
 
 
+
+    def test_pki_oracle_rejects_missing_duplicate_and_wrong_status(self):
+        rows = ("scan (/fixture/branch00/secret0000): 89 days to renew certificate [OK]\n"
+                "scan (/fixture/branch01/secret0001): 89 days to renew certificate [OK]\n")
+        bench.verify_pki_output(rows, "fixture", 2)
+        for bad in (rows.splitlines()[0], rows.replace("secret0001", "secret0000"),
+                    rows.replace("[OK]", "[CRITICAL]")):
+            with self.assertRaises(AssertionError):
+                bench.verify_pki_output(bad, "fixture", 2)
+
+    def test_profile_records_only_fixed_labels_and_durations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "profile.log"
+            log.write_text("GET 1000000\nGET 2000000\nLIST 4000000\nopenssl 5000000\n")
+            totals = bench.read_profile(log)
+            self.assertEqual(totals["GET"], (2, 3.0))
+            self.assertEqual(totals["LIST"], (1, 4.0))
+            self.assertEqual(totals["openssl"], (1, 5.0))
+            self.assertEqual(totals["health"], (0, 0.0))
+            log.write_text("GET -1\n")
+            with self.assertRaises(AssertionError):
+                bench.read_profile(log)
+            log.write_text("secret-path 100\n")
+            with self.assertRaises(AssertionError):
+                bench.read_profile(log)
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()
