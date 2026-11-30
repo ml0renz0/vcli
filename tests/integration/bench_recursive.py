@@ -11,6 +11,8 @@ import re
 import os
 from pathlib import Path
 import statistics
+import shutil
+import sys
 import subprocess
 import tarfile
 import tempfile
@@ -54,7 +56,8 @@ def validate_fixture() -> None:
         raise SystemExit("VCLI_BENCH_REPEATS must be within 2..20")
 
 
-def run_cli(binary: Path, command: str, expected_count: int) -> tuple[float, str]:
+def run_cli(binary: Path, command: str, expected_count: int,
+            profile_env: dict[str, str] | None = None) -> tuple[float, str]:
     with tempfile.TemporaryDirectory(prefix="vcli-recursive-bench-") as home:
         env = os.environ.copy()
         env.update({
@@ -65,6 +68,8 @@ def run_cli(binary: Path, command: str, expected_count: int) -> tuple[float, str
             "VAULT_KV_MOUNTS": "kv2,team/config",
         })
         env.pop("VAULT_SKIP_VERIFY", None)
+        if profile_env is not None:
+            env.update(profile_env)
         started = time.perf_counter_ns()
         result = subprocess.run(
             [str(binary), "-n"], input=command + "\n", env=env,
@@ -186,8 +191,129 @@ def run_set(mount: str, size: int, candidate: Path, baseline: Path | None) -> No
             report(f"size={size} {label}/{operation}", durations)
 
 
+
+# The wrapper records only fixed operation names and integer durations.
+# It forwards stdin/stdout/stderr unchanged and never logs argv or payloads.
+PROFILE_WRAPPER = r'''import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+if tool == "curl":
+    method = args[args.index("--request") + 1] if "--request" in args else "GET"
+    if method == "GET" and args[-1].endswith("/v1/sys/health"):
+        label = "health"
+    elif method in ("LIST", "GET"):
+        label = method
+    else:
+        label = "other"
+else:
+    label = "openssl"
+start = time.perf_counter_ns()
+result = subprocess.run([os.environ["VCLI_PROFILE_" + tool.upper()], *args])
+elapsed = time.perf_counter_ns() - start
+with open(os.environ["VCLI_PROFILE_LOG"], "a", encoding="ascii") as log:
+    log.write(f"{label} {elapsed}\n")
+sys.exit(result.returncode if result.returncode >= 0 else 128 - result.returncode)
+'''
+
+
+def profile_environment(directory: Path) -> tuple[dict[str, str], Path]:
+    log = directory / "profile.log"
+    env = {"PATH": str(directory) + os.pathsep + os.environ["PATH"],
+           "VCLI_PROFILE_LOG": str(log)}
+    for name in ("curl", "openssl"):
+        real = shutil.which(name)
+        if not real:
+            raise SystemExit(f"Missing profiler dependency: {name}")
+        env["VCLI_PROFILE_" + name.upper()] = str(Path(real).resolve())
+        wrapper = directory / name
+        wrapper.write_text("#!" + sys.executable + "\n" + PROFILE_WRAPPER)
+        wrapper.chmod(0o700)
+    return env, log
+
+
+def read_profile(log: Path) -> dict[str, tuple[int, float]]:
+    totals = {name: (0, 0) for name in ("health", "LIST", "GET", "openssl", "other")}
+    for line in log.read_text(encoding="ascii").splitlines():
+        label, duration = line.split()
+        ns = int(duration)
+        if label not in totals or ns < 0:
+            raise AssertionError("Invalid profiler record")
+        count, total = totals[label]
+        totals[label] = (count + 1, total + ns)
+    return {label: (count, ns / 1_000_000) for label, (count, ns) in totals.items()}
+
+
+def verify_pki_output(stdout: str, source: str, size: int) -> None:
+    expected = {f"{source}/branch{i % 10:02d}/secret{i:04d}"
+                for i in range(size)}
+    rows = re.findall(r"^scan \(([^)]+)\): \d+ days to renew certificate \[OK\]$",
+                      stdout, re.MULTILINE)
+    if len(rows) != size or {path.lstrip("/") for path in rows} != expected:
+        raise AssertionError("PKI scan did not return exactly the expected OK certificates")
+
+
+def run_pki_set(mount: str, size: int, candidate: Path, baseline: Path | None) -> None:
+    source = f"{mount}/pki-size-{size}"
+    with tempfile.TemporaryDirectory(prefix="vcli-pki-fixture-") as directory:
+        root = Path(directory)
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-days", "90", "-subj", "/CN=benchmark.invalid",
+             "-keyout", str(root / "key"), "-out", str(root / "cert")],
+            check=True, capture_output=True, timeout=30,
+        )
+        payload = {"scan_crt": (root / "cert").read_text(),
+                   "scan_key": (root / "key").read_text()}
+        for i in range(size):
+            path = f"{source}/branch{i % 10:02d}/secret{i:04d}"
+            api("POST", path, payload, token=os.environ["VAULT_TOKEN"])
+            # Verify the fixture independently of the CLI being benchmarked.
+            if api("GET", path, token=os.environ["VAULT_TOKEN"])["data"] != payload:
+                raise AssertionError("PKI fixture readback mismatch")
+        command = f"getallcertexpiration {source}"
+        samples = {"candidate": []}
+        if baseline is not None:
+            samples["baseline"] = []
+        for rep in range(REPEATS):
+            binaries = [("candidate", candidate)]
+            if baseline is not None:
+                binaries.append(("baseline", baseline))
+                if rep % 2 == 0:
+                    binaries.reverse()
+            for label, binary in binaries:
+                elapsed, stdout = run_cli(binary, command, size)
+                verify_pki_output(stdout, source, size)
+                samples[label].append(elapsed)
+        for label, durations in samples.items():
+            report(f"size={size} {label}/getallcertexpiration", durations)
+        # One separate instrumented run per binary: do not mix these timings
+        # with the uninstrumented A/B latency distribution.
+        for label, binary in [("candidate", candidate), ("baseline", baseline)]:
+            if binary is None:
+                continue
+            with tempfile.TemporaryDirectory(prefix="vcli-pki-profile-") as temp:
+                env, log = profile_environment(Path(temp))
+                elapsed, stdout = run_cli(binary, command, size, profile_env=env)
+                verify_pki_output(stdout, source, size)
+                totals = read_profile(log)
+                if (totals["LIST"][0] < 1 or totals["GET"][0] < size
+                        or totals["openssl"][0] < size or totals["other"][0]):
+                    raise AssertionError("Incomplete or unexpected PKI profile")
+                print(f"size={size} {label}/profile wall={elapsed:.1f}ms", flush=True)
+                for operation, (count, ms) in totals.items():
+                    print(f"  {operation}: count={count} child_wall={ms:.1f}ms", flush=True)
+
+
 def main() -> None:
     validate_fixture()
+    mode = os.getenv("VCLI_BENCH_MODE", "recursive")
+    if mode not in ("recursive", "pki"):
+        raise SystemExit("VCLI_BENCH_MODE must be recursive or pki")
     candidate = Path(os.getenv("VCLI_BENCH_CANDIDATE", str(VCLI))).resolve()
     baseline_arg = os.getenv("VCLI_BENCH_BASELINE")
     baseline = Path(baseline_arg).resolve() if baseline_arg else None
@@ -209,7 +335,10 @@ def main() -> None:
     try:
         for size in SIZES:
             print(f"Recursive benchmark ({size} secrets, {REPEATS} samples)", flush=True)
-            run_set(mount, size, candidate, baseline)
+            if mode == "pki":
+                run_pki_set(mount, size, candidate, baseline)
+            else:
+                run_set(mount, size, candidate, baseline)
     finally:
         if created_mount:
             api("DELETE", f"sys/mounts/{mount}", token=os.environ["VAULT_TOKEN"])
