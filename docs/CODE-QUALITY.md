@@ -910,3 +910,29 @@ Las suites E2E reales de PKI/Kerberos contra Vault TLS siguen intactas.
 - Se mantienen independientes las reglas operativas: `undelete` exige versiones soft-deleted, `destroy` exige versiones aún no destruidas; `destroy` conserva la confirmación `DESTROY` o `--yes` y ambos verifican metadata tras el POST. No hay reintentos de escrituras ni modificación del transporte.
 - Nuevo contrato aislado `tests.cli.test_kv2_version_validation` prueba ambos consumidores, montajes anidados, carpetas literales reservadas, entradas inválidas, límite numérico, repetidos, rutas inseguras y fallo del metadata helper. Incorporado a los jobs estáticos de Ubuntu y macOS, además de la matriz E2E Vault TLS inalterada.
 - **Estado:** refactorización candidata pendiente de aceptación CI; no declarar cerrada ni fusionar hasta resultado global verde.
+
+## 04-Q / ACC-09 — perfilado PKI opt-in
+
+Reutiliza el runner TLS desechable y el comparador A/B existente, sin
+añadir escaneos al gate normal:
+
+```bash
+VCLI_BENCH_MODE=pki bash scripts/bench-compare.sh none 10,100 4
+VCLI_BENCH_MODE=pki bash scripts/bench-compare.sh f774937 10,100 4
+```
+
+Cada tamaño tiene su propio árbol KV1, con certificados X.509 sintéticos
+válidos y su clave correspondiente. Se comprueba el fixture por API y
+la cardinalidad, rutas y estado OK de todas las filas de salida.
+Se alternan las muestras A/B sin instrumentación para mediana/p95.
+Una ejecución adicional por binario registra únicamente recuentos y
+tiempo de pared acumulado de procesos curl (health/LIST/GET) y OpenSSL;
+no guarda argumentos, rutas, credenciales ni payloads. Estos tiempos
+incluyen lanzamiento del proceso hijo, no son latencia pura del servidor
+ni tiempo de CPU. La ejecución instrumentada no se mezcla con las
+muestras A/B. El fixture homogéneo mide el caso de hojas con certificado;
+queda pendiente un perfil mixto representativo de SaaS y tamaños superiores
+a 1000, límite actual del comparador.
+
+Estado: arnés implementado, pendiente de ejecución TLS real y resultados.
+No se atribuye mejora ni se cierra ACC-09. No se cambia el CLI Bash.
