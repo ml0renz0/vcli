@@ -95,7 +95,9 @@ fi
 function vcli_tput(){
     [[ -t 1 && -n ${TERM:-} && $TERM != dumb ]] || return 0
     command -v tput >/dev/null 2>&1 || return 0
-    tput "$@" 2>/dev/null || true
+    # Terminfo output must not inherit the editor input stream. Some
+    # implementations initialise termios on stdin, racing queued keystrokes.
+    tput "$@" </dev/null 2>/dev/null || true
 }
 
 # URI encoder
