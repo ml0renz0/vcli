@@ -2801,13 +2801,23 @@ function vcli_delete_forward(){
     fi
 }
 
+# Read a continuation byte without reconfiguring Darwin's already-open TTY.
+# Keep the existing bounded timeout for a lone ESC or truncated sequence.
+function vcli_read_escape_byte(){
+    if [[ $OSTYPE == darwin* ]]; then
+        IFS= read -rn1 -t 0.2 "$1"
+    else
+        IFS= read -rsn1 -t 0.2 "$1"
+    fi
+}
+
 # Read one bounded ANSI CSI sequence through its final byte (0x40-0x7E).
 # Unknown sequences must be consumed without reaching the line editor.
 function vcli_read_csi(){
     local byte count
     csi_sequence=""
     for (( count=0; count<16; count++ )); do
-        if ! IFS= read -rsn1 -t 0.2 byte; then
+        if ! vcli_read_escape_byte byte; then
             csi_sequence=""
             return 1
         fi
@@ -3076,7 +3086,7 @@ function main(){
         fi
         case $_key in
             $'\x1b') # Escape, optionally followed by an ANSI CSI sequence
-                if IFS= read -rsn1 -t 0.2 _key; then
+                if vcli_read_escape_byte _key; then
                     if [[ $_key == "[" ]]; then
                         if vcli_read_csi; then
                             case $csi_sequence in
@@ -3096,7 +3106,7 @@ function main(){
                     elif [[ $_key == "O" ]]; then # SS3 (application cursor mode)
                         # Some terminals use ESC O H/F/A/B/C/D rather than CSI.
                         # Consume unsupported SS3 keys (e.g. F1=ESC O P) whole.
-                        if IFS= read -rsn1 -t 0.2 _ss3_key; then
+                        if vcli_read_escape_byte _ss3_key; then
                             [[ $vcli_paste_mode == yes ]] ||
                                 vcli_apply_navigation "$_ss3_key"
                         fi
