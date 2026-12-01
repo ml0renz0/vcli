@@ -951,7 +951,8 @@ class InteractiveShellTests(unittest.TestCase):
             try:
                 # Finish Up-arrow redraw before pressing Enter: on native
                 # Darwin the redraw still uses subprocess-backed terminfo.
-                self.send(fd, b"\x1b[A", pace=0.08)
+                # A terminal emits an arrow as a complete escape sequence.
+                os.write(fd, b"\x1b[A")
                 recalled = f"getallcertexpiration kv1/{prefix}".encode()
                 read_until(fd, recalled, timeout=10)
                 time.sleep(0.35)
@@ -1000,6 +1001,24 @@ class InteractiveShellTests(unittest.TestCase):
                 self.assertIsNone(child.poll())
             finally:
                 self.end(home, fd, child)
+
+
+    def test_50_buffered_csi_and_ss3_history_sequences(self):
+        """Real terminals deliver escape sequences in a single write."""
+        home, fd, child = self.session(history="help\n")
+        try:
+            for sequence in (b"\x1b[A", b"\x1bOA", b"\x1b[A"):
+                os.write(fd, sequence)
+                read_until(fd, b"help", timeout=8)
+                # Let the history redraw finish before submitting the line.
+                time.sleep(0.35)
+                os.write(fd, b"\n")
+                self.expect_help(fd)
+                time.sleep(0.35)
+                self.assertIsNone(child.poll())
+        finally:
+            self.end(home, fd, child)
+
 
 if __name__ == "__main__":
     unittest.main()
