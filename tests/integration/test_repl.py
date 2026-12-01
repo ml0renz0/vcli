@@ -954,9 +954,10 @@ class InteractiveShellTests(unittest.TestCase):
                 # A terminal emits an arrow as a complete escape sequence.
                 os.write(fd, b"\x1b[A")
                 recalled = f"getallcertexpiration kv1/{prefix}".encode()
-                read_until(fd, recalled, timeout=10)
-                time.sleep(0.35)
-                self.send(fd, b"\n", pace=0.08)
+                # Match the final erase-to-end sequence, not merely the text
+                # printed before the last terminfo subprocess has finished.
+                read_until(fd, recalled + b"\x1b[K", timeout=10)
+                os.write(fd, b"\n")
                 # Synchronise with the real curl LIST entry before Ctrl+C.
                 # The deadline is a test startup guard, NOT the 5s notice timer.
                 deadline = time.monotonic() + 18
@@ -1009,9 +1010,7 @@ class InteractiveShellTests(unittest.TestCase):
         try:
             for sequence in (b"\x1b[A", b"\x1bOA", b"\x1b[A"):
                 os.write(fd, sequence)
-                read_until(fd, b"help", timeout=8)
-                # Let the history redraw finish before submitting the line.
-                time.sleep(0.35)
+                read_until(fd, b"help\x1b[K", timeout=8)
                 os.write(fd, b"\n")
                 self.expect_help(fd)
                 time.sleep(0.35)
