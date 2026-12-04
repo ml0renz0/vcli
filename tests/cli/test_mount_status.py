@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 import subprocess
+import time
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[2] / "vcli"
@@ -39,12 +40,32 @@ _mount
         self.assertIn("not a KV secret mount", out.stdout)
         self.assertNotIn("secret payload", out.stdout)
 
-    def test_long_pki_scan_has_killable_delayed_notice(self):
+    def test_fast_pki_scan_releases_batch_pipes_on_success_and_failure(self):
         src = SOURCE.read_text(encoding="utf-8")
-        fn = re.search(r"^function _getallcertexpiration\(\)\{.*?^\}",src,re.M|re.S)
+        fn = re.search(r"^function _getallcertexpiration\(\)\{.*?^\}", src, re.M | re.S)
         self.assertIsNotNone(fn)
-        self.assertIn("sleep 5",fn.group(0))
-        self.assertIn('kill "$notice_pid"',fn.group(0))
-        self.assertIn('wait "$notice_pid"',fn.group(0))
+        # Exercise the actual timer and captured stdout/stderr. Stub only
+        # Vault traversal; the integration suite covers live TLS and X.509.
+        shell = fn.group(0) + r"""
+_vcli_absolute_path(){ printf '/kv1/test\n'; }
+_vcli_leaves(){
+    # Give the timer a chance to enter sleep before cancelling it.
+    sleep 0.1
+    [[ $1 == /kv1/test && $MODE == success ]] || return 1
+}
+MODE=$1
+_getallcertexpiration kv1/test
+"""
+        for mode, expected in (("success", 0), ("failure", 1)):
+            with self.subTest(mode=mode):
+                started = time.monotonic()
+                out = subprocess.run(["bash", "-c", shell, "test", mode],
+                                     capture_output=True, text=True, timeout=10)
+                elapsed = time.monotonic() - started
+                self.assertEqual(out.returncode, expected, out.stderr)
+                self.assertNotIn("large trees may take time", out.stderr)
+                self.assertLess(elapsed, 4.0, "Cancelled timer kept batch pipes open")
+                if expected:
+                    self.assertIn("certificate scan stopped", out.stderr)
 
 if __name__ == "__main__": unittest.main()
