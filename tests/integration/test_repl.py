@@ -1019,5 +1019,96 @@ class InteractiveShellTests(unittest.TestCase):
             self.end(home, fd, child)
 
 
+    def test_51_acc06_expiry_colors_and_filters(self):
+        """Check each result line on a PTY and through captured batch pipes."""
+        import re
+        import ssl
+        from datetime import datetime, timedelta, timezone
+        from uuid import uuid4
+        from .test_vault import api, ROOT_TOKEN
+
+        root = "kv1/acc06-" + uuid4().hex[:12]
+        path = root + "/service"
+        colors = {"ok": 2, "warning": 3, "critical": 1, "expired": 1}
+        cases = {"": set(colors), "-oo": set(colors) - {"ok"},
+                 "-ow": set(colors) - {"warning"}, "-oc": {"ok", "warning"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            def openssl(*args):
+                return subprocess.run(["openssl", *args], cwd=tmp, check=True,
+                                      capture_output=True, timeout=20).stdout
+
+            # Explicit validity dates work even on OpenSSL builds rejecting negative days.
+            (base / "index").touch()
+            (base / "serial").write_text("01\n")
+            (base / "ca.cnf").write_text(
+                "[ca]\ndefault_ca = test\n[test]\ndatabase = index\n"
+                "serial = serial\nnew_certs_dir = .\ndefault_md = sha256\n"
+                "policy = names\n[names]\ncommonName = supplied\n")
+            openssl("genrsa", "-out", "test.key", "2048")
+            now = datetime.now(timezone.utc)
+
+            def stamp(days):
+                return (now + timedelta(days=days)).strftime("%Y%m%d%H%M%SZ")
+
+            payload = {}
+            for stem, days in zip(colors, (60, 22, 7, -2)):
+                openssl("req", "-new", "-key", "test.key", "-out", "test.csr",
+                        "-subj", f"/CN={stem}.example.test")
+                crt = openssl("ca", "-batch", "-selfsign", "-config", "ca.cnf",
+                              "-keyfile", "test.key", "-in", "test.csr", "-notext",
+                              "-startdate", stamp(-5), "-enddate", stamp(days))
+                payload[stem + "_crt"] = crt.decode()
+                payload[stem + "_key"] = (base / "test.key").read_text()
+            api("POST", path, payload)
+            self.assertEqual(api("LIST", root + "/")["data"]["keys"], ["service"])
+            stored = api("GET", path)["data"]
+            self.assertTrue(stored == payload, "Unexpected certificate fixture")
+            for stem, days in zip(colors, (60, 22, 7, -2)):
+                (base / "check.pem").write_text(stored[stem + "_crt"])
+                expiry = openssl("x509", "-in", "check.pem", "-noout", "-enddate").decode().strip().split("=", 1)[1]
+                self.assertAlmostEqual(ssl.cert_time_to_seconds(expiry),
+                                       now.timestamp() + days * 86400, delta=2)
+
+            def check(output, expected, colored):
+                self.assertFalse(ROOT_TOKEN.encode() in output or b"PRIVATE KEY" in output)
+                if not colored:
+                    self.assertNotIn(b"\x1b", output)
+                lines = [line for line in output.splitlines() if b"days to renew" in line]
+                self.assertEqual(len(lines), len(expected))
+                for stem in expected:
+                    prefix = f"{stem} (/{path}): ".encode()
+                    suffix = f" days to renew certificate [{stem.upper()}]".encode()
+                    if colored:
+                        prefix = f"\x1b[3{colors[stem]}m".encode() + (
+                            b"\x1b[1m" if colors[stem] != 3 else b"") + prefix
+                        suffix += reset
+                    self.assertTrue(any(re.fullmatch(re.escape(prefix) + rb"-?\d+"
+                                                    + re.escape(suffix), line)
+                                        for line in lines), f"Incorrect {stem} result")
+
+            reset = subprocess.check_output(["tput", "-T", "xterm", "sgr0"])
+            env = {"VAULT_TOKEN": ROOT_TOKEN, "VAULT_KV_VERSION": "1"}
+            for term in ("xterm", "dumb"):
+                home, fd, child = self.session(term=term, extra_env=env)
+                try:
+                    for flag, expected in cases.items():
+                        with self.subTest(term=term, flag=flag):
+                            command = f"getallcertexpiration {root} {flag}".rstrip()
+                            self.send(fd, (command + "\n").encode(), pace=0.003)
+                            check(read_until(fd, b" >", timeout=15), expected, term == "xterm")
+                finally:
+                    self.end(home, fd, child)
+            for flag, expected in cases.items():
+                with self.subTest(batch=flag):
+                    out = subprocess.run([str(VCLI), "-n"], capture_output=True,
+                                         input=f"getallcertexpiration {flag + ' ' if flag else ''}{root}\n".encode(),
+                                         env={**os.environ, **env, "TERM": "xterm",
+                                              "HOME": tmp, "TMPDIR": tmp}, timeout=15)
+                    self.assertEqual(out.returncode, 0)
+                    check(out.stdout, expected, False)
+            self.assertTrue(api("GET", path)["data"] == stored, "Scan changed Vault data")
+
 if __name__ == "__main__":
     unittest.main()

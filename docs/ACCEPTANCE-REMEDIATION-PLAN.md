@@ -247,3 +247,18 @@ La columna **estado** expresa la mejor evidencia disponible **para el criterio c
 - `6ea9810`: regresión funcional de EOF en captura batch, éxito y fallo.
 - `c315601`: aislamiento de descriptores y cancelación/recolección del hijo sleep mediante TERM y wait.
 - Al retomar, no constan runs pull_request para `c315601`; pendiente CI y benchmark PKI A/B sobre Vault TLS. No cerrar ACC-09, fusionar ni publicar release.
+
+## ACC-09 y ACC-06 — 2026-12-12
+
+La [CI #345](https://github.com/ml0renz0/vcli/actions/runs/49004441145) superó el gate obligatorio en `afe3adc`, incluidos macOS, Alpine, Debian, cuatro versiones de Vault y playground. La aceptación SaaS de 8.640 secretos quedó fuera de esta ejecución.
+
+El [benchmark PKI #219](https://github.com/ml0renz0/vcli/actions/runs/49004479663) comparó `f77493707422` y `afe3adc` en un Vault TLS desechable. Cuatro muestras por variante y tamaño sin instrumentación, en ms.
+
+| Secretos | Mediana base | Mediana candidata | p95 base | p95 candidato |
+|---|---:|---:|---:|---:|
+| 10 | 5026,5 | 932,8 | 5028,0 | 944,0 |
+| 100 | 7305,7 | 7316,6 | 7349,2 | 7343,5 |
+
+La espera residual desaparece en el caso corto (−81,4 %). Con 100 secretos la diferencia de mediana es +0,15 %. ACC-09 sigue abierta para la comprobación a escala.
+
+ACC-06 incorpora `test_51_acc06_expiry_colors_and_filters`. Usa cuatro certificados X.509, comprueba los datos por API antes y después y valida la salida completa de cada estado con y sin filtros en PTY xterm, PTY dumb y batch. En Linux local pasó con API HTTPS simulada. Una mutación local de OK a rojo falló en los tres casos xterm pertinentes. Pendiente de CI con Vault real.
