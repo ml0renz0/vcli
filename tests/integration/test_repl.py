@@ -1110,5 +1110,67 @@ class InteractiveShellTests(unittest.TestCase):
                     check(out.stdout, expected, False)
             self.assertTrue(api("GET", path)["data"] == stored, "Scan changed Vault data")
 
+    def test_52_acc05_last_argument_across_pki_kerberos_and_failed_get(self):
+        """Use a mixed Vault subtree and inspect the history actually saved at exit."""
+        import base64
+        from urllib.error import HTTPError
+        from urllib.parse import quote
+        from uuid import uuid4
+        from .test_pki_kerberos import PkiKerberosContracts
+        from .test_vault import api, ROOT_TOKEN
+
+        root = "kv1/acc05-" + uuid4().hex[:12]
+        # Quotes and dollar signs are literal Vault key characters in the REPL.
+        folder = root + '/"quoted-$HOME"'
+        encoded = quote(folder, safe="/")
+        principal = "HTTP/service.example.test@EXAMPLE.TEST"
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "service.key"
+            crt = subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-days", "2", "-subj", "/CN=acc05.example.test", "-keyout", str(key)],
+                check=True, capture_output=True, timeout=25).stdout.decode()
+            cert = {"web_crt": crt, "web_key": key.read_text()}
+        krb = {"http_principal": principal,
+               "http_keytab": base64.b64encode(PkiKerberosContracts._make_keytab()).decode()}
+        api("POST", root + "/cert", cert)
+        api("POST", encoded + "/ticket", krb)
+        with self.assertRaises(HTTPError) as missing:
+            api("GET", encoded)
+        self.assertEqual(missing.exception.code, 404)
+        self.assertEqual(api("LIST", encoded + "/")["data"]["keys"], ["ticket"])
+
+        home, fd, child = self.session(term="dumb", extra_env={
+            "VAULT_TOKEN": ROOT_TOKEN, "VAULT_KV_VERSION": "1"})
+        try:
+            def command(line):
+                self.send(fd, (line + "\n").encode(), pace=0.005)
+                output = read_until(fd, b" >", timeout=15)
+                for secret in (ROOT_TOKEN, "PRIVATE KEY", krb["http_keytab"]):
+                    self.assertFalse(secret.encode() in output, "Unexpected secret in REPL")
+                return output
+
+            self.assertIn(b"requires a previous command", command("ls !$"))
+            scan = f"getallcertexpiration -oo {root}/"
+            result = command(scan)
+            self.assertIn(f"web (/{root}/cert)".encode(), result)
+            self.assertIn(b"[CRITICAL]", result)
+            tickets = command("getallkrblist !$")
+            self.assertEqual(tickets.splitlines().count(
+                f"{principal} | /{folder}/ticket".encode()), 1)
+            self.assertIn(b"[404]", command("cat " + folder))
+            listing = command("ls !$")
+            self.assertIn(b"ticket", listing.splitlines())
+            self.assertNotIn(b"cert", listing.splitlines())
+            self.send(fd, b"exit\n")
+            self.assertEqual(wait_pty_exit(fd, child), 0)
+            history = (Path(home.name) / ".vclistory").read_text().splitlines()
+            self.assertEqual(history, [scan, f"getallkrblist {root}/",
+                                       "cat " + folder, "ls " + folder, "exit"])
+        finally:
+            self.end(home, fd, child)
+        self.assertTrue(api("GET", root + "/cert")["data"] == cert)
+        self.assertTrue(api("GET", encoded + "/ticket")["data"] == krb)
+
 if __name__ == "__main__":
     unittest.main()
