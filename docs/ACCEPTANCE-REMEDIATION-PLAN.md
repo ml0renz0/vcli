@@ -239,3 +239,11 @@ La columna **estado** expresa la mejor evidencia disponible **para el criterio c
 - Hallazgo prioritario: las cuatro muestras de 10 secretos rondan 5 s pese al contrato PTY rápido. Hipótesis a reproducir: el sleep del aviso conserva descriptores de stdout/stderr tras matar el subshell, retrasando EOF en batch con pipes. Añadir regresión de captura batch y corregir el ciclo de vida del temporizador antes de optimizar OpenSSL. No declarar resuelto por el PTY existente.
 - [CI #46364454221](https://github.com/ml0renz0/vcli/actions/runs/46364454221) roja solo en macOS y gate: 233/234 E2E, fallo test_49 antes del LIST; la flecha arriba se convirtió en texto literal "[A". Candidato `a5fcb89` evita read -s en los tres puntos de lectura de continuación ANSI en Darwin, cuyo TTY ya está configurado sin eco. `fd4ca4a` usa escritura completa CSI en test_49 y añade test_50 CSI/SS3 repetido por PTY. No se amplían timeouts ni se suprimen aserciones. La causa exacta de la pérdida de ESC aún debe verificarse en macOS; CI nueva pendiente.
 - ACC-09 sigue abierto. Sin merge ni release.
+
+## ACC-09 — cancelación del temporizador batch (2026-12-12)
+
+- CI anterior #46767750780 verde sobre `cfc9c36`.
+- Reproducción aislada: 5,007 s antes y 0,107 s después; no es benchmark Vault.
+- `6ea9810`: regresión funcional de EOF en captura batch, éxito y fallo.
+- `c315601`: aislamiento de descriptores y cancelación/recolección del hijo sleep mediante TERM y wait.
+- Al retomar, no constan runs pull_request para `c315601`; pendiente CI y benchmark PKI A/B sobre Vault TLS. No cerrar ACC-09, fusionar ni publicar release.
