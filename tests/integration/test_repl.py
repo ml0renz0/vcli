@@ -1173,6 +1173,8 @@ class InteractiveShellTests(unittest.TestCase):
         self.assertTrue(api("GET", encoded + "/ticket")["data"] == krb)
 
     def test_53_acc03_tab_paths_options_and_cursor(self):
+        import json
+        import re
         from uuid import uuid4
         from .test_vault import api, ROOT_TOKEN
         prefix = "acc03-" + uuid4().hex[:10]
@@ -1194,7 +1196,10 @@ class InteractiveShellTests(unittest.TestCase):
             self.assertIn(b"leaf", read_until(fd, b" >").splitlines())
 
             self.send(fd, f"cat --ap\tkv2/data/{prefix}/alpha/le\t\n".encode())
-            self.assertIn(b'"fixture": true', read_until(fd, b" >"))
+            # jq may emit SGR sequences even on a dumb PTY.
+            output = re.sub(rb"\x1b\[[0-9;]*m", b"", read_until(fd, b" >"))
+            response = json.loads(output[output.index(b"{"):output.rindex(b"}") + 1])
+            self.assertIs(response["data"]["data"]["fixture"], True)
 
             # Complete before 'inner', then insert another directory at the cursor.
             self.send(fd, f"ls kv2/{prefix}/uniinner".encode())
