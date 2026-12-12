@@ -352,146 +352,68 @@ function is_cmd(){
 }
 
 
-# complete command
+# Complete only the text before the cursor. The editor owns the suffix.
 function completion(){
-    debug "run completion"
-    local -a tmparray
-    local found _cmd _path _secret paths
-    local -a commands=( ${!vcli_commands[@]} )
-    IFS=' ' read -r _cmd _option _path <<< "${@}"
-    if [[ ! $_path ]]; then
-        _path=$_option
-        unset _option
-    fi
-    debug "completion: command candidate"
-    # complete command
-    if [[ ! $_path ]]; then
-        if ! is_cmd "$_cmd" || [[ ! $_cmd =~ \ $ ]]; then
-            for c in "${commands[@]}"; do
-                if [[ $c =~ ^$_cmd ]]; then
-                    debug "found: $c"
-                    tmparray+=( $c )
-                fi
-            done
-            found=${#tmparray[@]}
-            debug "commands_found $found: " "${tmparray[@]}"
-            local tmpcmd_so_far cmd_so_far
-            if [[ $found == 1 ]]; then
-                cmd="${tmparray[0]} "
-                debug "completion: command prefix"
-            elif [[ $found -gt 1 ]]; then
-                echo
-                for p in "${tmparray[@]}"; do
-                    echo "$p"
-                done
-                local n=1
-                local i=0
-                # compare all found occurrences and build the common substring
-                while true ; do
-                    tmpcmd_so_far=${tmparray[$i]::$n}
-                    debug "tmpcmd_so_far: $tmpcmd_so_far"
-                    while [[ $i -lt ${#tmparray[@]} ]]; do
-                        debug "cmdmatch: i=$i n=$n ${tmparray[$i]::$n} == $tmpcmd_so_far"
-                        if [[ ${tmparray[$i]::$n} != "$tmpcmd_so_far" ]]; then
-                            end="true"
-                            break 2
-                        fi
-                        tmpcmd_so_far=${tmparray[$i]::$n}
-                        let i++
-                    done
-                    if [[ ! $end ]]; then
-                        cmd_so_far=$tmpcmd_so_far
-                        debug "completion: command prefix"
-                    fi
-                    let n++
-                    let i=0
-                done
-                cmd="$cmd_so_far"
-                debug "completion: command completed"
-                unset tmparray tmpcmd_so_far cmd_so_far end
-                prompt
-                return 1
-            fi
-        fi
-    # complete path or a help subcommand
+    local left="$1" right="${2:-}" word prefix name option directory paths item common
+    local separator="" api_path="" rest
+    local -a candidates=() matches=()
+    word=${left##* }
+    prefix=${left%"$word"}
+    IFS=' ' read -r name option rest <<< "$prefix"
+    if [[ -z $name || $name == help ]]; then
+        [[ -z $option ]] || return 0
+        candidates=("${!vcli_commands[@]}")
+        [[ -n $name || -n $right ]] || separator=" "
+    elif [[ $word == -* && -z $option ]]; then
+        case $name in
+            ls) candidates=(--api-path) ;;
+            cat) candidates=(--api-path --metadata --version) ;;
+            getcertexpiration|getallcertexpiration) candidates=(-oo -ow -oc) ;;
+            *) return 0 ;;
+        esac
+        [[ -n $right ]] || separator=" "
     else
-        if [[ $_cmd == help ]]; then
-            local candidate
-            for candidate in "${commands[@]}"; do
-                [[ $candidate == "$_path"* ]] && tmparray+=( "$candidate" )
-            done
-            if (( ${#tmparray[@]} == 1 )); then
-                cmd="help ${tmparray[0]}"
-            elif (( ${#tmparray[@]} > 1 )); then
-                printf '\n%s\n' "${tmparray[@]}"
-                prompt
-                return 1
-            fi
-            return 0
-        fi
-        debug "completion: searching path"
-        _secret=${_path##*/}
-        debug "completion: inspecting path"
-        if [[ $_path != "$_secret" ]]; then
-            _path=${_path%$_secret*}
+        directory=${word%"${word##*/}"}
+        word=${word##*/}
+        prefix+=$directory
+        if [[ $option == --api-path ]]; then
+            # Only LIST metadata. A cat data/ path remains unchanged in the editor.
+            case $name in
+                cat)
+                    vcli_validate_kv2_api_read_path GET "${directory}placeholder" api_path 2>/dev/null || return 0
+                    rest=${api_path#"/$VCLI_KV_MOUNT/data/"}
+                    api_path="/$VCLI_KV_MOUNT/metadata/${rest%placeholder}"
+                    ;;
+                ls)
+                    vcli_validate_kv2_api_read_path LIST "$directory" api_path 2>/dev/null || return 0
+                    ;;
+                *) return 0 ;;
+            esac
+            paths=$(_ls -_disable_colors_- -_api_path_- "$api_path") || return 0
         else
-            unset _path
+            paths=$(_ls -_disable_colors_- "$directory") || return 0
         fi
-        debug "completion: checking path"
-        paths=$(_ls "-_disable_colors_-" "$_path" | tr -t '\n' ' ' | tr -s ' ')
-        debug "completion: path list obtained"
-
-        backIFS=$IFS
-        IFS=$' '
-        for p in $paths; do
-            if [[ $p =~ ^$_secret ]]; then
-                debug "found path: $p"
-                tmparray+=( $p )
-            fi
-        done
-        IFS=$backIFS
-        found=${#tmparray[@]}
-        debug "paths_found $found: " "${tmparray[@]}"
-        debug "completion: resolved candidate"
-        local tmpath_so_far path_so_far
-        if [[ $found == 1 ]]; then
-            cmd="$_cmd ${_option:+$_option }$_path${tmparray[0]}"
-            debug "completion: path prefix"
-        elif [[ $found -gt 1 ]]; then
-            echo
-            for p in "${tmparray[@]}"; do
-                echo "$p" | sed -e "s/\//$CYAN\/$NONE/"
-            done
-            local n=1
-            local i=0
-            # compare all found occurrences and build the common substring
-            while true ; do
-                tmpath_so_far=${tmparray[$i]::$n}
-                debug "tmpath_so_far: $tmpath_so_far"
-                while [[ $i -lt ${#tmparray[@]} ]]; do
-                    debug "pathmatch: i=$i n=$n ${tmparray[$i]::$n} == $tmpath_so_far"
-                    if [[ ${tmparray[$i]::$n} != "$tmpath_so_far" ]]; then
-                        end="true"
-                        break 2
-                    fi
-                    tmpath_so_far=${tmparray[$i]::$n}
-                    let i++
-                done
-                if [[ ! $end ]]; then
-                    path_so_far=$tmpath_so_far
-                    debug "completion: path prefix"
-                fi
-                let n++
-                let i=0
-            done
-            cmd="$_cmd ${_option:+$_option }$_path$path_so_far"
-            debug "completion: path completed"
-            unset tmparray tmpath_so_far path_so_far end
-            prompt
-            return 1
-        fi
+        mapfile -t candidates <<< "$paths"
     fi
-    unset tmparray found
+
+    # Vault names are literal strings. Never interpret a prefix as a regex or glob.
+    for item in "${candidates[@]}"; do
+        [[ -n $item && $item == "$word"* && $item != *[[:space:][:cntrl:]]* ]] || continue
+        matches+=("$item")
+    done
+    (( ${#matches[@]} )) || return 0
+    common=${matches[0]}
+    if (( ${#matches[@]} > 1 )); then
+        printf '\n'
+        for item in "${matches[@]}"; do
+            printf '%s\n' "${item//\//$CYAN\/$NONE}"
+            while [[ $item != "$common"* ]]; do common=${common%?}; done
+        done
+        prompt
+        cmd="$prefix$common$right"
+        return 1
+    fi
+    cmd="$prefix$common$separator$right"
 }
 
 # Record accepted commands, including failed Vault requests, for reliable recall. Loading files is handled only by load_history.
@@ -3163,31 +3085,15 @@ function main(){
                 fi
             ;;
             $'\x09') # tab completions
-                completion "$cmd"
-                exit_status=$?
-
-                if [[ $exit_status == 0 ]]; then
-                    # move the cursor to the beginning to print the command selected
-                    [[ $pos != 1 ]] && vcli_tput cub $((pos-1)) # move cursor left to the beginning
-
-                    # print the command found in history
-                    len=0
-                    pos=1
-                    vcli_tput el # clean to the end of the line
-                    echo -n "$cmd"
-                    vcli_tput el # clean to the end of the line
-                    let len=${#cmd}
-                    let pos=len+1
-                else
-                    # print the command found in history
-                    len=0
-                    pos=1
-                    vcli_tput el # clean to the end of the line
-                    echo -n "$cmd"
-                    vcli_tput el # clean to the end of the line
-                    let len=${#cmd}
-                    let pos=len+1
+                local suffix="${cmd:pos-1}"
+                if completion "${cmd:0:pos-1}" "$suffix"; then
+                    (( pos <= 1 )) || vcli_tput cub "$((pos-1))"
                 fi
+                vcli_tput el
+                printf '%s' "$cmd"
+                len=${#cmd}
+                pos=$((len-${#suffix}+1))
+                [[ -z $suffix ]] || vcli_tput cub "${#suffix}"
             ;;
             $'\x12') # Ctrl+r
                 if [[ ! $cmd ]]; then

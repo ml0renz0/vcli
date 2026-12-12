@@ -1172,5 +1172,64 @@ class InteractiveShellTests(unittest.TestCase):
         self.assertTrue(api("GET", root + "/cert")["data"] == cert)
         self.assertTrue(api("GET", encoded + "/ticket")["data"] == krb)
 
+    def test_53_acc03_tab_paths_options_and_cursor(self):
+        from uuid import uuid4
+        from .test_vault import api, ROOT_TOKEN
+        prefix = "acc03-" + uuid4().hex[:10]
+        for folder in ("alpha", "alpine", "unique/sub/inner"):
+            api("POST", f"kv2/data/{prefix}/{folder}/leaf", {"data": {"fixture": True}})
+        metadata = f"kv2/metadata/{prefix}"
+        self.assertCountEqual(api("LIST", metadata + "/")["data"]["keys"],
+                              ["alpha/", "alpine/", "unique/"])
+        home, fd, child = self.session(term="dumb", extra_env={
+            "VAULT_TOKEN": ROOT_TOKEN, "VAULT_KV_VERSION": "2", "VAULT_KV_MOUNTS": "kv2"})
+        try:
+            self.send(fd, f"ls --ap\t{metadata}/al\t".encode(), pace=0.01)
+            partial = f"ls --api-path {metadata}/alp"
+            menu = read_until(fd, partial.encode(), timeout=12)
+            self.assertIn(b"alpha/", menu.splitlines())
+            self.assertIn(b"alpine/", menu.splitlines())
+            self.assertNotIn(b"leaf", menu)
+            self.send(fd, b"ha/\n")
+            self.assertIn(b"leaf", read_until(fd, b" >").splitlines())
+
+            self.send(fd, f"cat --ap\tkv2/data/{prefix}/alpha/le\t\n".encode())
+            self.assertIn(b'"fixture": true', read_until(fd, b" >"))
+
+            # Complete before 'inner', then insert another directory at the cursor.
+            self.send(fd, f"ls kv2/{prefix}/uniinner".encode())
+            self.send(fd, b"\x1b[D" * 5 + b"\t")
+            read_until(fd, f"ls kv2/{prefix}/unique/inner".encode())
+            self.send(fd, b"sub/\n")
+            self.assertIn(b"leaf", read_until(fd, b" >").splitlines())
+            self.send(fd, b"exit\n")
+            self.assertEqual(wait_pty_exit(fd, child), 0)
+            self.assertEqual((Path(home.name) / ".vclistory").read_text().splitlines(),
+                             [partial + "ha/", f"cat --api-path kv2/data/{prefix}/alpha/leaf",
+                              f"ls kv2/{prefix}/unique/sub/inner", "exit"])
+        finally:
+            self.end(home, fd, child)
+        self.assertEqual(api("LIST", metadata + "/unique/sub/inner/")["data"]["keys"],
+                         ["leaf"])
+
+    def test_54_acc04_help_ambiguity_and_literal_prefix(self):
+        home, fd, child = self.session(term="dumb")
+        try:
+            self.send(fd, b"help getallcert\t")
+            menu = read_until(fd, b" > help getallcert")
+            self.assertIn(b"getallcertlist", menu.splitlines())
+            self.assertIn(b"getallcertexpiration", menu.splitlines())
+            self.assertNotIn(b"shows expiration", menu)
+            self.send(fd, b"e\t\n")
+            self.assertIn(b"shows expiration date", read_until(fd, b" >"))
+            self.send(fd, b"help tr.\t\x7f\t\n")
+            self.assertIn(b"prints vault's secrets tree", read_until(fd, b" >"))
+            self.send(fd, b"exit\n")
+            self.assertEqual(wait_pty_exit(fd, child), 0)
+            self.assertEqual((Path(home.name) / ".vclistory").read_text().splitlines(),
+                             ["help getallcertexpiration", "help tree", "exit"])
+        finally:
+            self.end(home, fd, child)
+
 if __name__ == "__main__":
     unittest.main()
