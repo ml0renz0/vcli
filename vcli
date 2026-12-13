@@ -13,7 +13,7 @@ declare TMP="${TMPDIR:-/tmp}"
 # Keep user-visible backups and exports under TMP, but stage sensitive
 # requests in a distinct 0700 directory removed on exit or TERM/INT.
 declare VCLI_SESSION_TMP="" VCLI_SESSION_PID=""
-declare VCLI_TTY_STATE=""
+declare VCLI_TTY_STATE="" VCLI_TTY_FD=""
 umask 077
 
 function vcli_session_cleanup(){
@@ -40,6 +40,11 @@ function vcli_terminal_open(){
         stty "$saved" </dev/stdin || true
         return 1
     fi
+    # exit can run inside the command parser with stdin redirected to a pipe.
+    if ! exec {VCLI_TTY_FD}<&0; then
+        stty "$saved" || true
+        return 1
+    fi
     VCLI_TTY_STATE=$saved
 }
 
@@ -47,7 +52,8 @@ function vcli_terminal_restore(){
     [[ -n ${VCLI_TTY_STATE:-} ]] || return 0
     local saved=$VCLI_TTY_STATE
     VCLI_TTY_STATE=""
-    stty "$saved" </dev/stdin || true
+    stty "$saved" <&"$VCLI_TTY_FD" || true
+    exec {VCLI_TTY_FD}<&-
 }
 
 function vcli_session_open(){

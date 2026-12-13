@@ -1467,5 +1467,34 @@ printf 200
             self.assertRegex(inventory.stdout, r"(?m)^kv1/ +kv +listing unavailable \(HTTP 000\)$")
             self.assertNotIn("partial-private-value", inventory.stdout + inventory.stderr)
 
+    def test_61_exit_restores_original_terminal(self):
+        # Keep the slave open for inspection after the child exits. Exercise
+        # the Darwin editor branch on Linux too, with a real controlling PTY.
+        with tempfile.TemporaryDirectory() as home:
+            master, slave = pty.openpty()
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+            _vcli_prepare_pty(slave)
+            initial = termios.tcgetattr(slave)
+            initial[6][termios.VEOF] = b"\x04"
+            termios.tcsetattr(slave, termios.TCSANOW, initial)
+            before = termios.tcgetattr(slave)
+            env = dict(os.environ, HOME=home, TMPDIR=home, TERM="dumb",
+                       VAULT_TOKEN=os.environ["VCLI_TEST_READONLY_TOKEN"],
+                       OSTYPE="darwin-test")
+            child = subprocess.Popen([str(VCLI)], stdin=slave, stdout=slave, stderr=slave,
+                                     env=env, cwd=home, start_new_session=True,
+                                     preexec_fn=_vcli_tty_preexec)
+            try:
+                read_until(master, b" >", timeout=12)
+                self.assertNotEqual(termios.tcgetattr(slave), before)
+                self.send(master, b"exit\n")
+                self.assertEqual(wait_pty_exit(master, child), 0)
+                self.assertEqual(termios.tcgetattr(slave), before)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
+
 if __name__ == "__main__":
     unittest.main()

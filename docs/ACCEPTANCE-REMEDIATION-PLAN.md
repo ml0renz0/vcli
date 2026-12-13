@@ -291,3 +291,7 @@ En Linux local con PTY y API HTTPS simulada, antes del cambio la denegación de 
 - `test_60_acc07_acc08_interrupted_response` simula un corte de curl tras las cabeceras 200 con una respuesta parcial. Antes aparecían el cuerpo parcial y un falso éxito en stderr. Ahora se descarta el cuerpo, se indica 000 y el inventario señala el sondeo como no disponible. El contrato aislado de mount distingue también un array vacío de una respuesta sin keys.
 
 En Linux local se reprodujeron el fallo del prompt y la filtración con datos sintéticos. Tras el cambio pasaron los tres casos y las 20 pruebas locales de edición, listado e inventario. La validación con Vault TLS de los casos 58 y 59 corresponde a la matriz de CI de esta revisión. El corte en el caso 60 se inyecta de forma determinista.
+
+### Restauración del terminal al salir
+
+En la ejecución 49057236905, macOS falló al salir de la prueba 57 con un error de stty. El comando exit se ejecuta con la entrada del parser redirigida. Se conserva un descriptor del terminal original para restaurar su configuración desde el trap EXIT. La prueba 61 mantiene abierto el PTY y compara termios antes y después. En Linux con la rama Darwin del editor, la prueba falló antes del cambio y pasó después.
