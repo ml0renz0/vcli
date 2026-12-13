@@ -1236,5 +1236,117 @@ class InteractiveShellTests(unittest.TestCase):
         finally:
             self.end(home, fd, child)
 
+    def _check_list_pair(self, fd, path, status, keys=(), node=None):
+        """Check the prompt separately from the echoed input and command output."""
+        commands = []
+        for verb in ("tree", "ls"):
+            command = verb + " " + path
+            self.send(fd, (command + "\n").encode(), pace=0.005)
+            lines = read_until(fd, b" >", timeout=12).decode().splitlines()
+            self.assertEqual(lines[0].strip(), command)
+            self.assertTrue(lines[-1].startswith(f"[{status}] "), lines)
+            body = lines[1:-1]
+            if status != 200:
+                self.assertNotIn((node or "") + "/", body)
+                self.assertFalse(any(line.lstrip().startswith("`" + " ") for line in body))
+            elif verb == "tree":
+                self.assertEqual(body[0], (node or "") + "/")
+                self.assertCountEqual(body[1:], ["`" + " " + key for key in keys])
+            else:
+                self.assertCountEqual(body, keys)
+            commands.append(command)
+        return commands
+
+    def test_55_acc01_root_and_restricted_listing(self):
+        from urllib.error import HTTPError
+        from uuid import uuid4
+        from .test_vault import api, ROOT_TOKEN, invoke
+        mounts = api("GET", "sys/mounts")["data"]
+        self.assertIn("cubbyhole/", mounts)
+        home, fd, child = self.session(term="dumb", extra_env={"VAULT_TOKEN": ROOT_TOKEN})
+        try:
+            self._check_list_pair(fd, "/", 200, mounts)
+        finally:
+            self.end(home, fd, child)
+
+        token = os.environ["VCLI_TEST_READONLY_TOKEN"]
+        with self.assertRaises(HTTPError) as denied:
+            api("GET", "sys/mounts", token=token)
+        self.assertEqual(denied.exception.code, 403)
+        for verb in ("tree", "ls"):
+            result, _ = invoke(verb + " /", token=token)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("/", result.stdout.splitlines())
+        name = "acc01-" + uuid4().hex[:12]
+        api("POST", f"kv1/{name}/leaf", {"present": True})
+        self.addCleanup(api, "DELETE", f"kv1/{name}/leaf")
+        keys = api("LIST", f"kv1/{name}/", token=token)["data"]["keys"]
+        self.assertEqual(keys, ["leaf"])
+        home, fd, child = self.session(term="dumb", extra_env={"VAULT_TOKEN": token})
+        try:
+            history = self._check_list_pair(fd, "/", 403)
+            history += self._check_list_pair(fd, "kv1/" + name, 200, keys, name)
+            self.send(fd, b"exit\n")
+            self.assertEqual(wait_pty_exit(fd, child), 0)
+            self.assertEqual((Path(home.name) / ".vclistory").read_text().splitlines(),
+                             history + ["exit"])
+        finally:
+            self.end(home, fd, child)
+
+    def test_56_acc02_empty_then_populated_list(self):
+        from urllib.error import HTTPError
+        from uuid import uuid4
+        from .test_vault import api, ROOT_TOKEN
+        for version in (1, 2, None):
+            with self.subTest(version=version):
+                token = ROOT_TOKEN
+                if version:
+                    name = "acc02-" + uuid4().hex[:12]
+                    api("POST", "sys/mounts/" + name,
+                        {"type": "kv", "options": {"version": str(version)}})
+                    self.addCleanup(api, "DELETE", "sys/mounts/" + name)
+                else:
+                    name = "cubbyhole"
+                    token = api("POST", "auth/token/create",
+                                {"policies": ["default"], "ttl": "5m"})["auth"]["client_token"]
+                    self.addCleanup(api, "POST", "auth/token/revoke-self", {}, token)
+                endpoint = name + ("/metadata/" if version == 2 else "/")
+                with self.assertRaises(HTTPError) as empty:
+                    api("LIST", endpoint, token=token)
+                self.assertEqual(empty.exception.code, 404)
+                home, fd, child = self.session(term="dumb", extra_env={
+                    "VAULT_TOKEN": token, "VAULT_KV_VERSION": str(version or 1),
+                    "VAULT_KV_MOUNTS": name if version == 2 else "kv2"})
+                try:
+                    history = self._check_list_pair(fd, name, 404, node=name)
+                    data = {"present": True}
+                    target = name + ("/data/leaf" if version == 2 else "/leaf")
+                    api("POST", target, {"data": data} if version == 2 else data, token)
+                    keys = api("LIST", endpoint, token=token)["data"]["keys"]
+                    self.assertEqual(keys, ["leaf"])
+                    history += self._check_list_pair(fd, name + "/", 200, keys, name)
+                    self.send(fd, b"exit\n")
+                    self.assertEqual(wait_pty_exit(fd, child), 0)
+                    self.assertEqual((Path(home.name) / ".vclistory").read_text().splitlines(),
+                                     history + ["exit"])
+                finally:
+                    self.end(home, fd, child)
+
+    def test_57_acc11_word_edit_in_middle(self):
+        for delete in (b"\x17", b"\x1b\x7f", b"\x1b[127;5u", b"\x1b[27;5;127~"):
+            with self.subTest(delete=delete):
+                home, fd, child = self.session()
+                try:
+                    # Move to the start, then forward twice to just before 'ree'.
+                    self.send(fd, b"help junk ree" + b"\x1bb" * 3 + b"\x1bf" * 2
+                              + delete + b"t\n")
+                    self.assertIn(b"prints vault's secrets tree", read_until(fd, b" >"))
+                    self.send(fd, b"exit\n")
+                    self.assertEqual(wait_pty_exit(fd, child), 0)
+                    self.assertEqual((Path(home.name) / ".vclistory").read_text().splitlines(),
+                                     ["help tree", "exit"])
+                finally:
+                    self.end(home, fd, child)
+
 if __name__ == "__main__":
     unittest.main()

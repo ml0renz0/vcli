@@ -1019,7 +1019,7 @@ function vcli_emit_http_response(){
         # Do not dump its metadata as if cat had read a live secret.
         echo "vcli: KV v2 current version is deleted or destroyed; metadata remains" >&2
     elif [[ $data == '-_list_root_-' ]]; then
-        jq -r '.data | keys[]' "$file"
+        printf 'vcli: cannot list mounts (HTTP %s)\n' "$status" >&2
     elif [[ -s $file ]]; then
         jq '.' "$file"
     fi
@@ -1368,14 +1368,14 @@ function _cd(){
 
 # ls function
 function _ls(){
-    local url tmp status=0 disable_colors="" ignore_http_code=""
+    local url disable_colors=""
     local -a request_flags=()
     if [[ ${1:-} == "-_disable_colors_-" ]]; then
         disable_colors=yes
         shift
     fi
     if [[ ${1:-} == "-i" ]]; then
-        ignore_http_code="-i"
+        request_flags+=("-i")
         shift
     fi
     if [[ ${1:-} == "-_api_path_-" ]]; then
@@ -1386,28 +1386,30 @@ function _ls(){
         echo "vcli: invalid ls path" >&2
         return 1
     fi
-    [[ $url == / ]] || url+="/"
-    if [[ $url == "/" ]]; then
-        if [[ $disable_colors ]]; then
-            _cat /sys/mounts "-_list_root_-" | tr -d '"'
-        else
-            _cat /sys/mounts "-_list_root_-" | tr -d '"' | sed -e "s/\//$CYAN\/$NONE/"
-        fi
-        return
-    fi
-    [[ -n $ignore_http_code ]] && request_flags+=("$ignore_http_code")
-    # One transport and one owned temporary, regardless of color mode.
-    tmp=$(mktemp -- "${VCLI_SESSION_TMP:-$TMP}/ls.XXXXXX") || return 1
-    if ! _curl "${request_flags[@]}" "$url" "" LIST > "$tmp"; then
-        rm -f -- "$tmp"
-        return 1
-    fi
+    local entries=""
+    vcli_list_entries entries "$url" "${request_flags[@]}" || return 1
+    [[ -n $entries ]] || return 0
     if [[ $disable_colors ]]; then
-        jq -r '.data.keys[]' "$tmp" || status=$?
+        printf '%s\n' "$entries"
     else
-        jq -r '.data.keys[]' "$tmp" | sed -e "s/\//$CYAN\/$NONE/"
-        local -a stages=("${PIPESTATUS[@]}")
-        (( stages[0] == 0 && stages[1] == 0 )) || status=1
+        printf '%s\n' "${entries//\//$CYAN\/$NONE}"
+    fi
+}
+
+# Keep _curl in the editor shell so both ls and tree update the prompt.
+# A non-root LIST must not depend on access to sys/mounts.
+function vcli_list_entries(){
+    local -n listing_out="$1"
+    local endpoint="$2" tmp status=0
+    shift 2
+    tmp=$(mktemp -- "${VCLI_SESSION_TMP:-$TMP}/ls.XXXXXX") || return 1
+    if [[ $endpoint == / ]]; then
+        _curl "$@" /sys/mounts -_list_root_- GET > "$tmp" || status=1
+        if (( status == 0 )); then listing_out=$(<"$tmp"); fi
+    elif _curl "$@" "$endpoint/" "" LIST > "$tmp"; then
+        listing_out=$(jq -r 'if (.data.keys | type) == "array" then .data.keys[] else error("invalid Vault LIST response") end' "$tmp") || status=1
+    else
+        status=1
     fi
     rm -f -- "$tmp"
     return "$status"
@@ -1532,41 +1534,13 @@ function _tree(){
     [[ -n ${2:-} ]] && ((depth+=1))
     local node="${url##*/}"
     [[ $url == / ]] && node=""
-    if [[ $url == / ]]; then
-        # There is no LIST / endpoint. Root has mount points, like ls /.
-        paths=$(_ls "-_disable_colors_-" "/") || return 1
-        padecho "${node}/" "$depth" "$space" "$echo_space   "
-        while IFS= read -r path; do
-            [[ -n $path ]] && padecho "$path" "$((depth+1))" "$space\` " "$echo_space   "
-        done <<< "$paths"
-        return 0
-    fi
-    # The Vault API returns HTTP 404 when LIST has zero results, including
-    # empty mounts. Do not pretend an empty LIST is a successful tree.
-    if [[ $url != */*/* ]]; then
-        local roots data_file
-        roots=$(_ls "-_disable_colors_-" "/") || return 1
-        if grep -Fxq -- "${url#/}/" <<< "$roots"; then
-            data_file=$(mktemp "${VCLI_SESSION_TMP:-$TMP}/.vcli-tree.XXXXXX") || return 1
-            if ! _curl "$url/" "" LIST > "$data_file"; then
-                # Keep the original HTTP status for the interactive prompt.
-                rm -f -- "$data_file"
-                return 1
-            fi
-            paths=$(jq -r 'if (.data.keys | type) == "array" then .data.keys[] else error("invalid LIST") end' "$data_file") || { rm -f -- "$data_file"; return 1; }
-            rm -f -- "$data_file"
-        else
-            paths=$(_vcli_children "$url") || return 1
-        fi
-    else
-        paths=$(_vcli_children "$url") || return 1
-    fi
+    vcli_list_entries paths "$url" || return 1
     # Print only after Vault has successfully returned the children.
     padecho "${node}/" "$depth" "$space" "$echo_space   "
     while IFS= read -r path; do
         [[ -n $path ]] || continue
         space=${space/+/ }
-        if [[ $path == */ ]]; then
+        if [[ $url != / && $path == */ ]]; then
             _tree "$url/$path" "$depth" "$space+ " "$echo_space   " || return 1
         else
             padecho "$path" "$((depth+1))" "$space\` " "$echo_space   "
@@ -2773,6 +2747,7 @@ function vcli_apply_navigation(){
     case $1 in
         A) get_prev_cmd ;;
         B) get_next_cmd ;;
+        127\;5u|27\;5\;127~) vcli_delete_previous_word ;; # Ctrl+Backspace (CSI u / modifyOtherKeys)
         1\;5C|5C) vcli_move_word_right ;;
         1\;5D|5D) vcli_move_word_left ;;
         C) # Right

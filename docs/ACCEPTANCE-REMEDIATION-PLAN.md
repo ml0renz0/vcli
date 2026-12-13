@@ -275,3 +275,11 @@ En Linux local pasó con PTY y OpenSSL reales. Se simularon la API HTTPS y klist
 - `test_54_acc04_help_ambiguity_and_literal_prefix` comprueba las dos sugerencias para `help getallcert` y la recuperación tras `help tr.` sin coincidencias. Pasaba también antes del cambio.
 
 En Linux local pasaron los casos PTY 02, 41, 42, 53 y 54 con API HTTPS simulada y las cuatro pruebas de test_editor_quality. Para Vault real, consultar la ejecución del workflow de este commit.
+
+## ACC-01, ACC-02 y ACC-11 — navegación en PTY (2026-12-13)
+
+- `test_55_acc01_root_and_restricted_listing` compara la raíz con GET sys/mounts, verifica la denegación 403 en batch y PTY y comprueba la recuperación del prompt con LIST permitido en KV1. Se verifica el historial al salir.
+- `test_56_acc02_empty_then_populated_list` contrasta LIST 404 y 200 para KV1, KV2 y el cubbyhole de un token temporal. Comprueba las líneas del árbol, el código del prompt y el historial antes y después de escribir por API.
+- `test_57_acc11_word_edit_in_middle` edita una línea con Alt+B/F y borra la palabra anterior con Ctrl+W, Alt+Retroceso y dos codificaciones de Ctrl+Retroceso (CSI 127;5u y CSI 27;5;127~). Comprueba la ayuda ejecutada y la línea persistida. Si el terminal envía DEL sin modificador, se mantiene el borrado de un carácter.
+
+En Linux local con PTY y API HTTPS simulada, antes del cambio la denegación de raíz devolvía éxito en batch, el prompt retenía 200 tras LIST fallido sin acceso al inventario y se ignoraban ambas secuencias CSI de borrado. Después pasaron las tres pruebas. El caso simulado de KV1/KV2 omite los mounts temporales del inventario. La validación con Vault real corresponde a la matriz de CI de esta revisión.
