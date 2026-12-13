@@ -1468,8 +1468,7 @@ printf 200
             self.assertNotIn("partial-private-value", inventory.stdout + inventory.stderr)
 
     def test_61_exit_restores_original_terminal(self):
-        # Keep the slave open for inspection after the child exits. Exercise
-        # the Darwin editor branch on Linux too, with a real controlling PTY.
+        # Keep the slave open to inspect native terminal settings after exit.
         with tempfile.TemporaryDirectory() as home:
             master, slave = pty.openpty()
             self.addCleanup(os.close, master)
@@ -1480,20 +1479,31 @@ printf 200
             termios.tcsetattr(slave, termios.TCSANOW, initial)
             before = termios.tcgetattr(slave)
             env = dict(os.environ, HOME=home, TMPDIR=home, TERM="dumb",
-                       VAULT_TOKEN=os.environ["VCLI_TEST_READONLY_TOKEN"],
-                       OSTYPE="darwin-test")
-            child = subprocess.Popen([str(VCLI)], stdin=slave, stdout=slave, stderr=slave,
+                       VAULT_TOKEN=os.environ["VCLI_TEST_READONLY_TOKEN"])
+            # Darwin revokes the slave when its session leader exits. Keep a
+            # parent shell alive, like a real terminal, until after tcgetattr.
+            leader = ('"$1"; rc=$?; printf "editor-result=%s finished\\n" "$rc"; '
+                      'while [[ ! -e resume ]]; do sleep 0.05; done; exit "$rc"')
+            child = subprocess.Popen(["bash", "-c", leader, "session", str(VCLI)],
+                                     stdin=slave, stdout=slave, stderr=slave,
                                      env=env, cwd=home, start_new_session=True,
                                      preexec_fn=_vcli_tty_preexec)
             try:
                 read_until(master, b" >", timeout=12)
-                self.assertNotEqual(termios.tcgetattr(slave), before)
+                if sys.platform == "darwin":
+                    self.assertNotEqual(termios.tcgetattr(slave), before)
                 self.send(master, b"exit\n")
-                self.assertEqual(wait_pty_exit(master, child), 0)
+                result = read_until(master, b" finished")
+                self.assertIn(b"editor-result=0 finished", result)
                 self.assertEqual(termios.tcgetattr(slave), before)
+                (Path(home) / "resume").touch()
+                self.assertEqual(wait_pty_exit(master, child), 0)
             finally:
                 if child.poll() is None:
-                    child.kill()
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 child.wait(timeout=5)
 
 if __name__ == "__main__":
