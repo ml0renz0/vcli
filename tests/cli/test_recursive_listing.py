@@ -25,13 +25,16 @@ def production_helper():
     return match.group(0)
 
 
-def path_resolver():
+def listing_helpers():
     source = SOURCE.read_text(encoding="utf-8")
     match = re.search(r"^function _vcli_resolve_path\(\)\{.*?^\}", source,
                       re.MULTILINE | re.DOTALL)
     if not match:
         raise AssertionError("Missing production resolver")
-    return match.group(0)
+    listing = re.search(r"^function vcli_list_entries\(\)\{.*?^\}", source, re.M | re.S)
+    if not listing:
+        raise AssertionError("Missing production listing helper")
+    return 'TMP="${TMPDIR:-/tmp}"\n' + match.group(0) + "\n" + listing.group(0)
 
 
 class RecursiveListingContracts(unittest.TestCase):
@@ -85,18 +88,17 @@ current_pwd="/"
 debug(){ :; }
 padecho(){ printf "%s\n" "$1"; }
 basename(){ echo "external basename called" >&2; return 91; }
-_vcli_children(){
-  case "$1" in
-    /kv1/branch) printf "child/\n" ;;
-    /kv1/branch/child) printf "leaf\n" ;;
-    /) return 0 ;;
+_curl(){
+  case "$1:$3" in
+    /kv1/branch/:LIST) echo '{"data":{"keys":["child/"]}}' ;;
+    /kv1/branch/child/:LIST) echo '{"data":{"keys":["leaf"]}}' ;;
+    /sys/mounts:GET) printf 'kv1/\ncubbyhole/\n' ;;
     *) echo "Unexpected path: $1" >&2; return 9 ;;
   esac
 }
-_ls(){ printf 'kv1/\ncubbyhole/\n'; }
 _tree "/kv1/branch///" && _tree "/"
 '''
-        result = subprocess.run(["bash", "-c", path_resolver() + "\n" + match.group(0) + stub],
+        result = subprocess.run(["bash", "-c", listing_helpers() + "\n" + match.group(0) + stub],
                                 text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(),
@@ -107,20 +109,19 @@ _tree "/kv1/branch///" && _tree "/"
         self.assertIsNotNone(match)
         stub = r'''
 current_pwd=""
-TMP="${TMPDIR:-/tmp}"
 debug(){ :; }
 padecho(){ printf "%s\n" "$1"; }
-_ls(){ printf "cubbyhole/\nkv1/\n"; }
+
 _curl(){ http_code=404; return 1; }
-_vcli_children(){ echo "unexpected recursive listing" >&2; return 22; }
+
 _tree cubbyhole
 status=$?
 [[ $http_code == 404 ]] || exit 97
 exit "$status"
 '''
-        out = subprocess.run(["bash", "-c", path_resolver() + "\n" + match.group(0) + stub],
+        out = subprocess.run(["bash", "-c", listing_helpers() + "\n" + match.group(0) + stub],
                              capture_output=True, text=True, timeout=5)
-        self.assertNotEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.returncode, 1, out.stderr)
         self.assertEqual(out.stdout, "", "A 404 LIST must not print a phantom tree")
 
     def test_tree_nested_404_remains_failure(self):
@@ -130,12 +131,17 @@ exit "$status"
 current_pwd=""
 debug(){ :; }
 padecho(){ printf "%s\n" "$1"; }
-_vcli_children(){ return 1; }
+_curl(){ http_code=404; return 1; }
 _tree kv1/absent
+status=$?
+[[ $http_code == 404 ]] || exit 97
+exit "$status"
 '''
-        out = subprocess.run(["bash", "-c", path_resolver() + "\n" + match.group(0) + stub],
+        out = subprocess.run(["bash", "-c", listing_helpers() + "\n" + match.group(0) + stub],
                              capture_output=True, text=True, timeout=5)
-        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(out.stdout, "")
+
     def test_backup_avoids_repeated_mkdir_and_preserves_nested_files(self):
         """Six nested leaves share two secret directories."""
         import tarfile
@@ -202,7 +208,7 @@ class LsListingContracts(unittest.TestCase):
         match = re.search(r"^function _ls\(\)\{.*?^\}", source, re.M | re.S)
         if not match:
             raise AssertionError("Missing production _ls")
-        cls.ls = path_resolver() + "\n" + match.group(0)
+        cls.ls = listing_helpers() + "\n" + match.group(0)
 
     def call_ls(self, command, body='{"data":{"keys":["team/","secret"]}}',
                 fail_http=False, fail_temp=False, cwd="/kv1"):
@@ -229,7 +235,7 @@ jq() {
     printf 'jq\n' >> "$TRACE"
     command jq "$@"
 }
-_cat() { printf '"kv1/"\n"kv2/"\n'; }
+
 '''
             if fail_temp:
                 stub += '\nmktemp() { return 17; }\n'
@@ -299,9 +305,10 @@ _cat() { printf '"kv1/"\n"kv2/"\n'; }
 current_pwd="/kv1/team/"
 debug() { :; }
 padecho() { printf '%s\n' "$1"; }
-_vcli_children() {
+_curl() {
   printf '%s\n' "$1" >> "$URLS"
-  [[ "$1" != /kv1/team/sub ]] || printf 'leaf\n'
+  [[ "$3" == LIST ]] || return 1
+  echo '{"data":{"keys":["leaf"]}}'
 }
 _tree sub
 current_pwd=""
@@ -310,19 +317,21 @@ _tree kv1/team/sub
         with tempfile.TemporaryDirectory(prefix="vcli-tree-path-") as tmp:
             env = os.environ.copy()
             env["URLS"] = str(Path(tmp) / "urls")
-            result = subprocess.run(["bash", "-c", path_resolver() + "\n" + match.group(0) + stub],
+            result = subprocess.run(["bash", "-c", listing_helpers() + "\n" + match.group(0) + stub],
                                     env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(Path(env["URLS"]).read_text().splitlines(),
-                             ["/kv1/team/sub", "/kv1/team/sub"])
+                             ["/kv1/team/sub/", "/kv1/team/sub/"])
             self.assertEqual(result.stdout.splitlines(),
                              ["sub/", "leaf", "sub/", "leaf"])
 
-    def test_root_listing_preserves_root_display_without_http(self):
-        result, calls, leftovers, _ = self.call_ls('_ls "-_disable_colors_-" "/"')
+    def test_root_listing_uses_mount_inventory_once(self):
+        result, calls, leftovers, urls = self.call_ls('_ls "-_disable_colors_-" "/"',
+                                                       body="kv1/\nkv2/")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "kv1/\nkv2/\n")
-        self.assertEqual(calls, [])
+        self.assertEqual(calls, ["curl"])
+        self.assertEqual(urls, ["/sys/mounts"])
         self.assertEqual(leftovers, [])
 
 if __name__ == "__main__":
