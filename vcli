@@ -1091,6 +1091,8 @@ function _curl(){
     local started_at=$SECONDS
     status=$(printf 'X-Vault-Token: %s\n' "$vault_token" | curl "${args[@]}" "$url")
     curl_status=$?
+    # Headers alone do not prove the response arrived intact.
+    (( curl_status == 0 )) || status=000
     if [[ $VERBOSE == yes ]]; then
         # Do not echo Vault tokens, paths, payloads or response bodies.
         printf 'vcli: HTTP %s -> %s (%ds)\n' "$method" "${status:-000}" "$((SECONDS-started_at))" >&2
@@ -1105,7 +1107,7 @@ function _curl(){
         if [[ $method == POST || $method == PUT || $method == PATCH || $method == DELETE ]]; then
             printf 'vcli: OUTCOME_UNKNOWN method=%s path=/%s; verify Vault state before retrying\n' "$method" "$path" >&2
         fi
-        [[ $ignore_http_code == no ]] && cat "$response_file" >&2
+        # A partial response may contain secret data. Never copy it to stderr.
         render_status=1
     elif [[ $ignore_http_code == no ]]; then
         http_code="$status"
@@ -1258,10 +1260,15 @@ function _mount(){
     local data
     if [[ ! $url ]]; then
         local details mounted name backend backend_version list_path list_status
-        details=$(_curl /sys/mounts "" GET) || return 1
-        # Inspect the authoritative mount options, not the client's KV2 map:
-        # a discovered KV2 engine may not appear in VAULT_KV_MOUNTS.
-        mounted=$(jq -r '.data | to_entries | sort_by(.key)[] | [.key,.value.type,(.value.options.version // "1")] | @tsv' <<< "$details") || return 1
+        # Run the inventory GET in this shell so its status reaches the prompt.
+        details=$(mktemp -- "${VCLI_SESSION_TMP:-$TMP}/inventory.XXXXXX") || return 1
+        if ! _curl /sys/mounts "" GET > "$details" ||
+           ! mounted=$(jq -r '.data | to_entries | sort_by(.key)[] | [.key,.value.type,(.value.options.version // "1")] | @tsv' "$details"); then
+            rm -f -- "$details"
+            return 1
+        fi
+        # Scope per-mount HTTP codes to this function after the inventory GET.
+        local http_code
         echo "mounted paths (first-level content only):"
         while IFS=$'\t' read -r name backend backend_version; do
             [[ -n $name ]] || continue
@@ -1271,8 +1278,12 @@ function _mount(){
                 [[ $backend == kv && $backend_version == 2 ]] && list_path="/${name}metadata/"
                 # A typed API request must never pass through logical-path
                 # KV2 auto-routing (including when the client map is stale).
-                if _curl -_api_path_- "$list_path" "" LIST >/dev/null 2>&1; then
-                    list_status="contains entries"
+                http_code=000
+                if _curl -_api_path_- "$list_path" "" LIST > "$details"; then
+                    list_status=$(jq -er '
+                        .data.keys | if type != "array" then error("invalid LIST")
+                        elif length == 0 then "empty" else "contains entries" end
+                    ' "$details" 2>/dev/null) || list_status="listing unavailable (invalid LIST)"
                 else
                     case $http_code in
                         404) list_status="empty" ;;
@@ -1283,6 +1294,7 @@ function _mount(){
             fi
             printf '%-28s %-12s %s\n' "$name" "$backend" "$list_status"
         done <<< "$mounted"
+        rm -f -- "$details"
     # mount $url
     else
         # get full path if relative reference

@@ -283,3 +283,11 @@ En Linux local pasaron los casos PTY 02, 41, 42, 53 y 54 con API HTTPS simulada 
 - `test_57_acc11_word_edit_in_middle` edita una línea con Alt+B/F y borra la palabra anterior con Ctrl+W, Alt+Retroceso y dos codificaciones de Ctrl+Retroceso (CSI 127;5u y CSI 27;5;127~). Comprueba la ayuda ejecutada y la línea persistida. Si el terminal envía DEL sin modificador, se mantiene el borrado de un carácter.
 
 En Linux local con PTY y API HTTPS simulada, antes del cambio la denegación de raíz devolvía éxito en batch, el prompt retenía 200 tras LIST fallido sin acceso al inventario y se ignoraban ambas secuencias CSI de borrado. Después pasaron las tres pruebas. El caso simulado de KV1/KV2 omite los mounts temporales del inventario. La validación con Vault real corresponde a la matriz de CI de esta revisión.
+
+## ACC-07 y ACC-08 — observabilidad (2026-12-13)
+
+- `test_58_acc07_verbose_cat_and_http_errors` contrasta GET 200 y 404, la ausencia de solicitudes en help y la desactivación de verbose en PTY. En batch verifica por separado el valor solicitado en stdout y el diagnóstico de método, estado y duración en stderr. El token y el valor no pertenecen al diagnóstico.
+- `test_59_acc08_scoped_inventory_and_private_cubbyhole` comprueba la denegación del inventario y un token temporal con acceso al inventario pero sin LIST en KV1 ni KV2. Contrasta los permisos y el cubbyhole vacío y poblado por API. El prompt conserva el estado del GET de inventario y cada fila refleja su propio LIST.
+- `test_60_acc07_acc08_interrupted_response` simula un corte de curl tras las cabeceras 200 con una respuesta parcial. Antes aparecían el cuerpo parcial y un falso éxito en stderr. Ahora se descarta el cuerpo, se indica 000 y el inventario señala el sondeo como no disponible. El contrato aislado de mount distingue también un array vacío de una respuesta sin keys.
+
+En Linux local se reprodujeron el fallo del prompt y la filtración con datos sintéticos. Tras el cambio pasaron los tres casos y las 20 pruebas locales de edición, listado e inventario. La validación con Vault TLS de los casos 58 y 59 corresponde a la matriz de CI de esta revisión. El corte en el caso 60 se inyecta de forma determinista.

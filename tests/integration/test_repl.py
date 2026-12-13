@@ -1348,5 +1348,124 @@ class InteractiveShellTests(unittest.TestCase):
                 finally:
                     self.end(home, fd, child)
 
+    def test_58_acc07_verbose_cat_and_http_errors(self):
+        from uuid import uuid4
+        from urllib.error import HTTPError
+        from .test_vault import api, ROOT_TOKEN, invoke
+        path = "kv1/acc07-" + uuid4().hex[:12]
+        marker = "value-" + uuid4().hex
+        api("POST", path, {"canary": marker})
+        self.addCleanup(api, "DELETE", path)
+        self.assertTrue(api("GET", path)["data"]["canary"] == marker)
+        with self.assertRaises(HTTPError) as missing:
+            api("GET", path + "-absent")
+        self.assertEqual(missing.exception.code, 404)
+        home, fd, child = self.session(term="dumb", extra_env={
+            "VAULT_TOKEN": ROOT_TOKEN, "VERBOSE": "no", "DEBUG": "no"})
+        try:
+            def command(line):
+                self.send(fd, (line + "\n").encode(), pace=0.005)
+                output = read_until(fd, b" >").decode()
+                self.assertFalse(ROOT_TOKEN in output or "X-Vault-Token" in output)
+                return output
+
+            self.assertIn("verbose mode ON", command("verbose"))
+            self.assertNotIn("vcli: HTTP", command("help tree"))
+            for suffix, code in (("", 200), ("-absent", 404)):
+                out = command("cat " + path + suffix)
+                traces = [line for line in out.splitlines() if "vcli: HTTP" in line]
+                self.assertEqual(len(traces), 1)
+                self.assertRegex(traces[0], rf"^vcli: HTTP GET -> {code} \([0-9]+s\)$")
+                self.assertEqual(out.count(marker), int(code == 200))
+                self.assertTrue(out.splitlines()[-1].startswith(f"[{code}] "))
+            self.assertIn("verbose mode OFF", command("verbose"))
+            quiet = command("cat " + path)
+            self.assertNotIn("vcli: HTTP", quiet)
+            self.assertEqual(quiet.count(marker), 1)
+        finally:
+            self.end(home, fd, child)
+        result, history = invoke("verbose\ncat " + path)
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(marker in result.stdout and marker not in history)
+        self.assertTrue(ROOT_TOKEN not in result.stderr)
+        self.assertRegex(result.stderr, r"^vcli: HTTP GET -> 200 \([0-9]+s\)\n$")
+
+    def test_59_acc08_scoped_inventory_and_private_cubbyhole(self):
+        from urllib.error import HTTPError
+        from uuid import uuid4
+        from .test_vault import api
+        name = "acc08-" + uuid4().hex[:12]
+        restricted = os.environ["VCLI_TEST_READONLY_TOKEN"]
+        home, fd, child = self.session(term="dumb", extra_env={"VAULT_TOKEN": restricted})
+        try:
+            self.send(fd, b"mount\n")
+            denied = read_until(fd, b" >")
+            self.assertTrue(denied.splitlines()[-1].startswith(b"[403] "))
+            self.assertNotIn(b"mounted paths", denied)
+        finally:
+            self.end(home, fd, child)
+        policy = "sys/policies/acl/" + name
+        api("POST", policy, {"policy": 'path "sys/mounts" { capabilities = ["read"] }'})
+        self.addCleanup(api, "DELETE", policy)
+        token = api("POST", "auth/token/create",
+                    {"policies": [name, "default"], "ttl": "5m"})["auth"]["client_token"]
+        self.addCleanup(api, "POST", "auth/token/revoke-self", {}, token)
+        self.assertIn("kv1/", api("GET", "sys/mounts", token=token)["data"])
+        for endpoint, expected in (("kv1/", 403), ("kv2/metadata/", 403), ("cubbyhole/", 404)):
+            with self.assertRaises(HTTPError) as exc:
+                api("LIST", endpoint, token=token)
+            self.assertEqual(exc.exception.code, expected)
+        home, fd, child = self.session(term="dumb", extra_env={"VAULT_TOKEN": token})
+        try:
+            for label in ("empty", "contains entries"):
+                if label == "contains entries":
+                    api("POST", "cubbyhole/" + name, {"private": "hidden-value"}, token)
+                    self.assertEqual(api("LIST", "cubbyhole/", token=token)["data"]["keys"], [name])
+                self.send(fd, b"mount\n")
+                output = read_until(fd, b" >", timeout=15).decode()
+                self.assertFalse(any(value in output for value in (token, name, "hidden-value")))
+                self.assertTrue(output.splitlines()[-1].startswith("[200] "))
+                for mount in ("kv1", "kv2"):
+                    self.assertRegex(output, rf"(?m)^{mount}/ +kv +not authorized to list\r?$")
+                self.assertRegex(output, rf"(?m)^cubbyhole/ +cubbyhole +{label}\r?$")
+            self.send(fd, b"\x04")
+            self.assertEqual(wait_pty_exit(fd, child), 0)
+        finally:
+            self.end(home, fd, child)
+
+    def test_60_acc07_acc08_interrupted_response(self):
+        """Inject curl exit 18 after HTTP headers and a partial secret body."""
+        from .test_vault import invoke
+        with tempfile.TemporaryDirectory() as tmp:
+            curl = Path(tmp) / "curl"
+            curl.write_text("""#!/bin/bash
+while (( $# )); do
+    case $1 in
+        --output) shift; file=$1 ;;
+        *) url=$1 ;;
+    esac
+    shift
+done
+cat >/dev/null
+case $url in
+    */sys/health) echo '{}' > "$file" ;;
+    */sys/mounts) echo '{"data":{"kv1/":{"type":"kv"}}}' > "$file" ;;
+    *) printf '{"data":{"key":"partial-private-value' > "$file"
+       printf 200
+       exit 18 ;;
+esac
+printf 200
+""")
+            curl.chmod(0o700)
+            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "VERBOSE": "no"}
+            result, _ = invoke("verbose\ncat kv1/item", env_extra=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("partial-private-value", result.stdout + result.stderr)
+            self.assertRegex(result.stderr, r"^vcli: HTTP GET -> 000 \([0-9]+s\)\n$")
+            inventory, _ = invoke("mount", env_extra=env)
+            self.assertEqual(inventory.returncode, 0)
+            self.assertRegex(inventory.stdout, r"(?m)^kv1/ +kv +listing unavailable \(HTTP 000\)$")
+            self.assertNotIn("partial-private-value", inventory.stdout + inventory.stderr)
+
 if __name__ == "__main__":
     unittest.main()
